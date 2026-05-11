@@ -1,0 +1,493 @@
+# Academic Application Generation Pipeline
+
+A structured, deterministic pipeline for generating tailored faculty and postdoc application materials. **Not an open-ended AI agent.** A controlled system that turns your research profile + a job posting into specific, bounded documents.
+
+---
+
+## Core Philosophy
+
+**Problem:** Generic "write my research statement" prompts produce generic output because the LLM fills gaps with fluff.
+
+**Solution:** Break generation into sections, pass **only relevant context** per section, enforce **rigid templates** with explicit constraints.
+
+Instead of:
+```
+"write my research statement"  
+→ [generic output]
+```
+
+This system does:
+```
+"write past research using ONLY these 5 publications, aligned to THIS job's focus areas"
+→ [specific, bounded output]
+```
+
+---
+
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                    JOB DESCRIPTION (JD)                     │
+└────────────────────────┬────────────────────────────────────┘
+                         │
+                         ▼
+         ┌────────────────────────────────┐
+         │   JOB ANALYZER                 │
+         │  (Deterministic extraction)    │
+         │  - research keywords           │
+         │  - teaching load               │
+         │  - institution type            │
+         │  - visa sponsorship            │
+         └────────────┬───────────────────┘
+                      │
+                      ▼
+         ┌──────────────────────────────────┐
+         │  PROFILE CONTEXT FILTER          │
+         │  (Bounded selection)             │
+         │  - Filter publications by job    │
+         │  - Select relevant teaching      │
+         │  - Choose aligned future work    │
+         └────────────┬─────────────────────┘
+                      │
+                      ▼
+         ┌──────────────────────────────────┐
+         │  PROMPT TEMPLATES                │
+         │  (Rigid, constrained)            │
+         │  - Research statement            │
+         │  - Teaching statement            │
+         │  - Future directions             │
+         │  - Cover letter                  │
+         └────────────┬─────────────────────┘
+                      │
+                      ▼
+         ┌──────────────────────────────────┐
+         │  LLM GENERATION                  │
+         │  (Ollama / local inference)      │
+         └────────────┬─────────────────────┘
+                      │
+                      ▼
+         ┌──────────────────────────────────┐
+         │  VALIDATION                      │
+         │  - Word count                    │
+         │  - Paragraph structure           │
+         │  - Prohibited phrases            │
+         │  - Citations present             │
+         └────────────┬─────────────────────┘
+                      │
+                      ▼
+┌─────────────────────────────────────────────────────────────┐
+│              APPLICATION PACKAGE (OUTPUT)                   │
+│  - research_statement.txt                                   │
+│  - teaching_statement.txt                                   │
+│  - future_directions.txt                                    │
+│  - cover_letter.txt                                         │
+│  - job_profile.json (extracted requirements)                │
+│  - metadata.json                                            │
+└─────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Core Components
+
+### 1. **Profile Schema** (`kavya_profile_complete.json`)
+
+Structured, atomic data about your research, teaching, and capabilities:
+
+```json
+{
+  "metadata": {...},
+  "research_profile": {
+    "primary_taxonomy": "...",
+    "specializations": [...]
+  },
+  "publications": {
+    "peer_reviewed_conferences": [...],
+    "patents_filed": [...]
+  },
+  "teaching_experience": {
+    "instructor_of_record": [...],
+    "teaching_assistantship": [...]
+  },
+  "future_research_directions": [...],
+  "technical_capabilities": {
+    "programming_languages": {...},
+    "ml_frameworks_and_tools": [...],
+    "deployment_targets": [...]
+  }
+}
+```
+
+**Design principle:** All data is **enumerated, not prose**. No hallucination possible.
+
+---
+
+### 2. **Job Analyzer** (`job_analyzer.py`)
+
+Deterministic extraction of job requirements. **No LLM interpretation.**
+
+**Extracts:**
+- Research keywords (keyword matching)
+- Institution type (R1, teaching-focused, hybrid)
+- Teaching load classification (heavy/moderate/light)
+- Student involvement signals
+- Visa sponsorship policy
+- Location
+
+**Example output:**
+```json
+{
+  "institution_type": "R1_research",
+  "research_areas": ["embedded_inference", "model_compression"],
+  "teaching_load": "moderate",
+  "research_keywords": ["pruning", "quantization", "FPGA", "embedded"],
+  "visa_sponsorship": true
+}
+```
+
+---
+
+### 3. **Context Filter** (`context_filter.py`)
+
+Selects **only relevant** profile sections for a specific job.
+
+**Filtering logic:**
+- **Publications:** Rank by keyword overlap + research thread alignment. Select top 5-6.
+- **Teaching:** Filter by teaching load expectation (heavy load → more examples; light load → graduate-level only).
+- **Future directions:** Select threads aligned to job's research areas.
+- **Technical highlights:** Extract 3-5 skills matching job focus.
+
+**Why this matters:** You pass ~200 tokens of profile per section, not 2000. The LLM can't drift into generic praise because relevant context is **bounded and specific**.
+
+---
+
+### 4. **Prompt Templates** (`prompts.py`)
+
+Rigid, templated prompts with explicit constraints.
+
+**Example: Research Statement Template**
+
+```
+System Prompt:
+  - Use ONLY publications provided
+  - Cite each publication exactly once
+  - Avoid superlatives ("novel", "significant", etc.)
+  - Stay within word count strictly
+
+User Prompt:
+  Generate RESEARCH STATEMENT for {position} at {institution}
+  
+  PUBLICATIONS TO REFERENCE (use ALL, cite by number):
+  [1] Unstructured Pruning for Multi-Layer Perceptrons with Tanh Activation (IEEE iSES 2023)
+  [2] Range Based Hardware Optimization of Multi-Layer Perceptrons with ReLUs (IEEE iSES 2022)
+  ...
+  
+  CONSTRAINTS:
+  - 3 paragraphs, 200-250 words
+  - Prohibited phrases: "novel", "significant", "cutting-edge"
+  - Citations: [1], [2], etc.
+  
+  OUTPUT: Research statement text only, no preamble.
+
+Constraints:
+  word_count: {min: 200, max: 250}
+  prohibited_phrases: ["novel", "significant", ...]
+```
+
+The LLM **cannot** hallucinate publications (they're enumerated). It **cannot** drift into fluff (prohibited phrases). It **must** follow structure (explicit requirements).
+
+---
+
+### 5. **Orchestration Layer** (`pipeline.py`)
+
+End-to-end workflow:
+
+```python
+pipeline = ApplicationPipeline(
+    profile_path="/path/to/profile.json",
+    llm_fn=my_ollama_function  # Local inference
+)
+
+package = pipeline.generate_application(
+    jd_text=job_description,
+    position_title="Assistant Professor",
+    institution_name="State University",
+    application_date="2026-04-21"
+)
+```
+
+**Workflow:**
+1. Parse JD → extract job profile
+2. Filter profile for job → bounded context
+3. Generate each section via template + LLM
+4. Validate each section (word count, structure, prohibited phrases)
+5. Export to files + JSON metadata
+
+---
+
+## Usage
+
+### Setup
+
+```bash
+# Prerequisites
+pip install --upgrade pip
+# No external deps needed beyond base Python for core pipeline
+# For local LLM: Ollama (ollama.com)
+
+# Files needed
+- kavya_profile_complete.json   (your structured profile)
+- job_analyzer.py               (deterministic JD parsing)
+- context_filter.py             (profile filtering)
+- prompts.py                    (prompt templates)
+- pipeline.py                   (orchestration)
+```
+
+### Basic Example
+
+```python
+from pipeline import ApplicationPipeline, SectionType
+
+# Initialize
+pipeline = ApplicationPipeline(
+    profile_path="kavya_profile_complete.json",
+    llm_fn=my_local_llm_function  # Signature: (system_prompt, user_prompt) -> str
+)
+
+# Generate application
+jd = open("job_posting.txt").read()
+
+package = pipeline.generate_application(
+    jd_text=jd,
+    position_title="Assistant Professor",
+    institution_name="State University",
+    application_date="2026-04-21",
+    sections_to_generate=[
+        SectionType.RESEARCH_STATEMENT,
+        SectionType.TEACHING_STATEMENT,
+        SectionType.FUTURE_DIRECTIONS,
+        SectionType.COVER_LETTER
+    ]
+)
+
+# Check validation
+if package.valid:
+    print("✓ All sections valid")
+else:
+    for section_type, section in package.generated_sections.items():
+        if not section.valid:
+            print(f"✗ {section_type.value}: {section.validation_errors}")
+
+# Export
+from pipeline import export_application_package
+files = export_application_package(package, output_dir="./application_output")
+print(f"Exported to: {files}")
+```
+
+### With Ollama
+
+```python
+import subprocess
+import json
+
+def ollama_llm(system_prompt: str, user_prompt: str) -> str:
+    """Call local Ollama instance."""
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt}
+    ]
+    
+    response = subprocess.run(
+        ["ollama", "run", "mistral"],  # or llama3.1
+        input=json.dumps({"messages": messages}),
+        capture_output=True,
+        text=True
+    )
+    
+    return response.stdout.strip()
+
+pipeline = ApplicationPipeline(
+    profile_path="kavya_profile_complete.json",
+    llm_fn=ollama_llm
+)
+
+package = pipeline.generate_application(
+    jd_text=jd_text,
+    position_title="Assistant Professor",
+    institution_name="MIT",
+    application_date="2026-04-21"
+)
+```
+
+---
+
+## Design Principles
+
+### 1. **Bounded Context**
+Each section receives ~200 tokens of profile, not 2000. This prevents the LLM from inventing content.
+
+### 2. **Deterministic Extraction**
+Job analysis uses keyword matching + heuristics, **not LLM interpretation**. No drift.
+
+### 3. **Explicit Constraints**
+- Word counts are hard (validated post-generation)
+- Paragraph structure is explicit
+- Prohibited phrases are enumerated
+- Citations are numbered
+
+### 4. **Enumerated Content**
+Publications, teaching roles, and future directions are **lists of structured records**, not prose summaries. The LLM can't reference work you haven't done.
+
+### 5. **Validation Loop**
+Every generated section is validated. Failures indicate:
+- Word count violations → regenerate with stricter prompt
+- Prohibited phrases → regenerate with explicit blocking
+- Structure violations → explicit paragraph count requirement
+
+### 6. **Modular Generation**
+Each section is independent. You can:
+- Regenerate individual sections without rerunning the pipeline
+- Swap out the LLM function (local → cloud, different model)
+- Override specific sections manually
+
+---
+
+## Extending the System
+
+### Add a New Section Type
+
+1. **Add to `SectionType` enum** (`prompts.py`):
+   ```python
+   class SectionType(Enum):
+       NEW_SECTION = "new_section"
+   ```
+
+2. **Create template** (`prompts.py`):
+   ```python
+   NEW_SECTION_TEMPLATE = PromptTemplate(
+       section_type=SectionType.NEW_SECTION,
+       system_prompt="...",
+       user_prompt="...",
+       constraints={...}
+   )
+   TEMPLATES[SectionType.NEW_SECTION] = NEW_SECTION_TEMPLATE
+   ```
+
+3. **Add format logic** (`pipeline.py`, `_generate_section()`):
+   ```python
+   elif section_type == SectionType.NEW_SECTION:
+       user_prompt = template.user_prompt.format(...)
+   ```
+
+### Customize Filtering Logic
+
+Edit `ProfileContextFilter._filter_*()` methods to change ranking / selection criteria:
+
+```python
+def _filter_publications(self, job_keywords, job_research_areas):
+    # Change scoring formula, selection size, etc.
+    ...
+```
+
+### Add Profile Fields
+
+1. Update `kavya_profile_complete.json` with new field
+2. Add selection logic in `ProfileContextFilter`
+3. Reference in templates if needed
+
+---
+
+## Output Format
+
+Each application generates:
+
+```
+application_output/
+├── metadata.json           # Job info, sections generated, timestamp
+├── job_profile.json        # Parsed job requirements
+├── research_statement.txt  # Generated section + validation status
+├── teaching_statement.txt
+├── future_directions.txt
+└── cover_letter.txt
+```
+
+Each `.txt` file includes:
+- Generated section content
+- Word count
+- Validation status (pass/fail)
+- Validation errors (if any)
+
+---
+
+## Validation Rules
+
+| Section | Min Words | Max Words | Min Paragraphs | Max Paragraphs | Prohibited Phrases |
+|---------|-----------|-----------|----------------|----------------|-------------------|
+| Research Statement | 200 | 250 | 3 | 3 | novel, significant, state-of-the-art, cutting-edge |
+| Teaching Statement | 150 | 200 | 2 | 3 | student-centered, engaging, passionate, dynamic |
+| Future Directions | 200 | 300 | 2 | 3 | groundbreaking, innovative, transformative |
+| Cover Letter | 250 | 350 | 3 | 4 | - |
+
+---
+
+## Troubleshooting
+
+### Generated sections are too short / generic
+
+**Check:**
+1. Is filtered context being passed? (Use `export_application_package()` to inspect)
+2. Is LLM function returning output? (Add print statements)
+3. Are templates formatted correctly? (Check placeholder names)
+
+### Validation failures
+
+**Word count:**
+- Adjust `min_words` / `max_words` in `prompts.py`
+- Or regenerate with stricter LLM instruction
+
+**Prohibited phrases:**
+- Check if LLM is using them. Add to `system_prompt` if not explicitly blocked.
+
+**Paragraph structure:**
+- Ensure user prompt explicitly says "X paragraphs"
+
+### LLM not respecting constraints
+
+This is typically a **prompt engineering issue**, not a code issue:
+- Make constraints more explicit in system prompt
+- Use examples in system prompt
+- Add explicit "Output format:" section
+- Regenerate with a better LLM (Llama 3.1 > Mistral for instruction following)
+
+---
+
+## Future Enhancements
+
+- [ ] Multi-turn regeneration (if validation fails, retry with updated prompt)
+- [ ] PDF export (via LaTeX or reportlab)
+- [ ] Publication deduplication across jobs
+- [ ] Job tracking (log applications, outcomes)
+- [ ] A/B testing (generate multiple variants, rank by validation score)
+- [ ] Integration with job boards (auto-scrape JD from URL)
+
+---
+
+## Files
+
+| File | Purpose |
+|------|---------|
+| `kavya_profile_complete.json` | Your structured profile |
+| `job_analyzer.py` | Deterministic JD parsing |
+| `context_filter.py` | Profile filtering logic |
+| `prompts.py` | Prompt templates + formatting |
+| `pipeline.py` | Orchestration layer |
+| `README.md` | This file |
+
+---
+
+## License & Attribution
+
+This is a custom pipeline for academic applications. Use freely.
+
+Designed for precision, determinism, and production-grade output.
